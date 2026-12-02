@@ -1,81 +1,109 @@
-# Behavior Video Preprocessing
+# aind behavior video preprocessing
 
-This capsule preprocesses behavior videos (e.g. CLAHE contrast enhancement of the Eye camera video) and writes near-lossless, GPU-decodable copies of the processed videos to `/results`. Use it to prepare videos for pose-estimation models that were trained on preprocessed frames — for example the `lp_clahe5` eye-tracking models, whose training recipe is this capsule's default setting.
+Applies optional frame preprocessing to behavior videos before Lightning Pose inference. The capsule is driven entirely by one config file, `preprocessing.yaml`. Two modes are supported:
 
-> **Rule of thumb:** a model must see the same preprocessing at inference that it saw at training. If you are preparing videos for the lp_clahe5 eye models, use the default CLAHE settings shown below and don't change them.
+- **none** — bypass. No video is written; downstream uses the original video.
+- **clahe** — CLAHE contrast enhancement, written as a new H.264 `.mp4`.
 
-## How to Install
+A model must be run on videos preprocessed the same way as its training data, so pick the mode that matches the model.
 
-Nothing to install — the capsule's Dockerfile builds its environment (ffmpeg, OpenCV, PyYAML) automatically on Code Ocean.
-
-## How to Run
-
-1. **Attach your data asset(s)** containing the videos. Videos are found under `/data`.
-2. **Provide a config file** named `preprocessing.yaml` (attach it as a small data asset, so it lands at `/data/preprocessing.yaml`). See Inputs below.
-3. **Run the capsule.** No other arguments are needed. 
-4. **Collect the results.** Processed videos appear under `/results`, in the same folder layout as the input, plus a `preprocessing.json` file describing exactly what was done.
-
-## Inputs (Config)
-
-The config file is the capsule's only interface — everything is controlled from it. A ready-to-use example for the eye videos:
+## Config file
 
 ```yaml
-video_glob: "**/*[eE]ye*.mp4"   # process the Eye camera video only
-workers: 8                       # parallel workers (optional)
-steps:                           # what to do to each frame (required)
+# /data/preprocessing.yaml
+video_glob: "*/behavior-videos/<camera>/video.mp4"   # optional, relative to /data; default **/*.mp4
+workers: 8                                           # optional; default min(8, CPUs)
+steps:                                               # required
   - method: clahe
-    clip_limit: 5.0
-    tile_grid: 8
+    clip_limit: 5.0                                  # optional; default 5.0
+    tile_grid: 8                                     # optional; default 8
 ```
 
-| key | required? | meaning | default |
-|---|---|---|---|
-| `video_glob` | no | which videos to process, as a glob pattern relative to `/data` | `**/*.mp4` (all mp4s) |
-| `workers` | no | how many videos chunks to process in parallel; `1` = sequential | `min(8, CPUs)` |
-| `steps` | **yes** | ordered list of preprocessing steps applied to every frame | — |
+| Key | Required | Meaning |
+|---|---|---|
+| `steps` | yes | Ordered list of preprocessing steps. `[]` means bypass. The only available method is `clahe`. |
+| `video_glob` | no | Which videos under `/data` to process. Hidden files and folders are skipped. |
+| `workers` | no | Number of parallel chunks per video. |
 
-If you list several steps, they are applied in order to each frame, and the video is still encoded only once at the end.
-
-### Turning preprocessing off (bypass)
-
-To run without any preprocessing, write an **explicit empty list**:
+For bypass, write an empty list:
 
 ```yaml
 steps: []
 ```
 
-The capsule then writes no output videos — only the `preprocessing.json` record — and downstream analyses should keep using the original data asset. Note that simply *omitting* the config file, or leaving out `steps`, is an **error**, not a bypass: skipping preprocessing has to be stated on purpose.
+`none` is not a valid step name; an empty `steps` list is how bypass is requested.
 
-### If your config has a mistake
+Validation is strict. A missing config file, an unknown key, an unknown method, or an unknown method parameter stops the run with a message naming the allowed options. A glob that matches no video is also an error.
 
-The capsule fails immediately with a message naming what's allowed — it never silently falls back to defaults. This happens for: a missing config file, an unknown key, an unknown method name, or a misspelled parameter (e.g. `cliplimit` instead of `clip_limit`). Read the error message; it tells you the valid options.
+## CLAHE
+
+Each frame is converted to grayscale, equalized with OpenCV CLAHE, and replicated to three identical channels. The defaults (`clip_limit: 5.0`, `tile_grid: 8`, meaning an 8x8 tile grid) match the `lp_clahe5` eye-model training recipe. Keep the defaults for those models.
 
 ## Outputs
 
-Everything lands in `/results`:
+```
+/results/
+├── preprocessing.json                    # always written, last (success marker)
+├── behavior-videos/<camera>/video.mp4    # clahe only; mirrors the input layout below the asset folder
+└── videoN/                               # pipeline mode only; copy of the manager's config folder
+    ├── config.yaml
+    └── preprocessing.yaml
+```
 
-- **Processed videos**, mirroring the input folder layout (e.g. `/data/<asset>/a/b/Eye_video.mp4` → `/results/a/b/Eye_video.mp4`). The encoding is near-lossless H.264 (`libx264 -crf 12`, `yuv420p`): lossless 4:4:4 is not used because the GPU decoder in Lightning Pose cannot read it.
-- **`preprocessing.json`** — a record of what was actually done: the steps and parameter values applied, each input video (with a checksum), frame counts, dimensions, fps, and timing. This file is written last, so **if it's present, the run succeeded**; if it's missing, treat the run as failed.
+`preprocessing.json` records the steps and the parameter values actually applied, the encoder, the worker count, and one entry per video (input path, a SHA-256 of the first 64 MB of the input, output path, frame count, fps, dimensions, chunk sizes, elapsed time). In bypass mode each video entry has `"bypassed": true` and no output.
 
-## Methods
+### Encoding
 
-Currently one method is available.
+Output videos are encoded with `libx264 -crf 12 -preset veryfast`, `yuv420p`, High profile. This is near-lossless and can be decoded on GPU (NVDEC) by Lightning Pose.
 
-### `clahe`
+### How a video is processed
 
-Contrast Limited Adaptive Histogram Equalization. This boosts local contrast: instead of stretching the brightness of the whole image at once, it divides each frame into a grid of small tiles and equalizes the contrast *within each tile separately*. That makes dim, low-contrast regions (like a dark pupil against a dark eyelid) much easier to see and track, without blowing out already-bright areas. The capsule converts each frame to grayscale first, applies CLAHE, then replicates the enhanced grayscale image to 3 identical channels (so the output is still a standard color-format video that models expect).
+1. The video's fps, size and frame count are read from the container. Invalid values stop the run.
+2. The frame range is split into `workers` chunks. Each chunk is decoded, transformed and encoded in its own process, writing parts to `/scratch`.
+3. Parts are joined with an ffmpeg stream copy (no second encode).
+4. The output frame count is checked against the number of frames processed. A mismatch, a short read, or an inaccurate seek stops the run.
 
-| parameter | meaning | default |
-|---|---|---|
-| `clip_limit` | How strongly contrast may be amplified in each tile. Higher values mean more aggressive enhancement — dim details become more visible, but noise gets amplified too. Lower values are gentler. (`1.0` ≈ almost no enhancement; OpenCV's usual default is `2.0`; this capsule defaults to `5.0` because that's what the lp_clahe5 models were trained with.) | `5.0` |
-| `tile_grid` | How finely the frame is divided for local equalization: `8` means an 8×8 grid, i.e. 64 tiles, each enhanced based on its own local brightness. A larger number means smaller tiles → more local adaptation (good for small features, but can look patchy); a smaller number means bigger tiles → smoother, more global enhancement. | `8` |
+## Usage
 
-The defaults match the **lp_clahe5** eye-model training recipe exactly — for those models, keep them.
+```bash
+./run                                  # uses /data/preprocessing.yaml
+./run /data/*/preprocessing.yaml       # a path or glob; must resolve to exactly one file
+```
 
-## Parallel Chunked Processing
+The single optional argument (App Panel field "Config path") is the config location.
 
-Each video is split into `workers` frame ranges that are processed in parallel, each encoded, then joined with an ffmpeg stream copy (no re-encode). The result is identical to processing the video sequentially. Set `workers: 1` in the config to process sequentially.
+Environment variables:
 
-## Tests
+| Variable | Meaning |
+|---|---|
+| `PREPROC_MAX_FRAMES` | Process only the first N frames, sequentially. For smoke tests. |
+| `PREPROC_SCRATCH` | Folder for temporary chunk files. Default `/scratch`. |
 
-Run `python -m pytest ../tests -q` from `code/`. The tests check that the CLAHE defaults match the lp_clahe5 training recipe, that chunked output is pixel-identical to sequential output, and that config validation fails loudly.
+## Role in the pipeline
+
+The inference manager writes one `videoN/` folder per requested video, containing `config.yaml` and `preprocessing.yaml`. The pipeline runs this capsule once per folder, in parallel, with:
+
+- `/data/videoN/` — that video's config folder
+- `/data/behavior_mount/` — the behavior data asset
+
+The pipeline passes `/data/*/preprocessing.yaml` as the config path. After preprocessing, `run` copies the `videoN/` folder into `/results` so the Lightning Pose capsule receives the per-video config alongside the preprocessed video (if any).
+
+## Code layout
+
+| File | Purpose |
+|---|---|
+| `run` | Entrypoint. Resolves the config path, runs `run_capsule.py`, carries the `videoN/` folder to `/results`. |
+| `run_capsule.py` | Config loading and validation, chunked processing, manifest writing. |
+| `preprocess/registry.py` | The list of available methods. Adding a method means one factory plus one entry here. |
+| `preprocess/clahe.py` | The CLAHE transform and its defaults. |
+
+## Requirements
+
+Python with `opencv-python`, `numpy` and `pyyaml`, plus an `ffmpeg` build that includes `libx264`. In the pipeline the capsule runs with 16 CPUs and 120 GB RAM.
+
+## Known limitations
+
+- **No re-encode-only mode.** Videos that Lightning Pose cannot decode on GPU as they are (for example MJPEG `.avi` from some rigs) are not converted in bypass mode.
+- **Output keeps the input file name.** A `.avi` input processed with CLAHE is written as H.264 inside a `.avi` file, not `.mp4`.
+- **Constant frame rate is assumed.** The output is written at the container's reported fps; audio is not carried over.
+- **Seek errors mention a flag that does not exist.** If a video is not frame-accurately seekable, the message says to rerun with `--workers 1`; set `workers: 1` in the config instead.
